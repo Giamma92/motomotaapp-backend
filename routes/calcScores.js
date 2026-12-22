@@ -71,13 +71,30 @@ router.post('/championship/:id/recalculate-all', authMiddleware, authorizeRoles(
 
         if (error) return res.status(500).json({ error: error.message });
 
-        const today = new Date().toISOString().split('T')[0];
+        const { data: cfg } = await db
+            .from('configuration')
+            .select('timezone')
+            .eq('championship_id', championshipId)
+            .maybeSingle();
+        const { DEFAULT_CHAMPIONSHIP_TIMEZONE, formatYyyyMmDd, normalizeTimeZone } = require('../utils/championshipTime');
+        const tz = normalizeTimeZone(cfg?.timezone || DEFAULT_CHAMPIONSHIP_TIMEZONE);
+        const today = formatYyyyMmDd(new Date(), tz);
         const concludedRaces = (races || []).filter(r => r.event_date <= today);
 
         const resultsSummary = [];
         for (const race of concludedRaces) {
-            await invalidateRaceScores(championshipId, race.id);
-            const calcRes = await calculateAndPersistStandings(championshipId, race.id, { force: true });
+            const invRes = await invalidateRaceScores(championshipId, race.id);
+            if (!invRes?.ok) {
+                resultsSummary.push({
+                    calendarId: race.id,
+                    raceOrder: race.race_order,
+                    ok: false,
+                    error: invRes?.error || 'Failed to invalidate race scores',
+                    usersCount: 0
+                });
+                continue;
+            }
+            const calcRes = await calculateAndPersistStandings(championshipId, race.id, { force: true, notify: false });
             resultsSummary.push({
                 calendarId: race.id,
                 raceOrder: race.race_order,
@@ -108,7 +125,7 @@ function parseIds(championshipIdRaw, calendarIdRaw) {
     return { championshipId, calendarId };
 }
 
-async function calculateAndPersistStandings(championshipId, calendarId, { force = false } = {}) {
+async function calculateAndPersistStandings(championshipId, calendarId, { force = false, notify = true } = {}) {
     const [
         fantasyTeams,
         initialLineups,
@@ -198,6 +215,7 @@ async function calculateAndPersistStandings(championshipId, calendarId, { force 
         scoringContext: effectiveScoringContext
     });
 
+    const { now: _ignoredNow, ...hashableScoringContext } = effectiveScoringContext || {};
     const sourceHash = computeSourceHash({
         championshipId,
         calendarId,
@@ -206,7 +224,7 @@ async function calculateAndPersistStandings(championshipId, calendarId, { force 
         raceBets,
         sprintBets,
         motogpResults,
-        scoringContext: effectiveScoringContext
+        scoringContext: hashableScoringContext
     });
 
     let runStatus = 'completed';
@@ -301,7 +319,7 @@ async function calculateAndPersistStandings(championshipId, calendarId, { force 
     // per-user settings, verify the insert result (supabase never throws) and
     // push to the affected devices. The promise is awaited before returning so
     // serverless hosts cannot freeze the sends mid-flight.
-    const standingChangeNotifications = (async () => {
+    const standingChangeNotifications = notify ? (async () => {
       try {
         const changed = aggregatedStandings.filter(a => {
           const prev = oldPos.get(a.user_id);
@@ -333,26 +351,24 @@ async function calculateAndPersistStandings(championshipId, calendarId, { force 
         const { error: insertError } = await db.from('notifications').insert(notifs);
         if (insertError) throw insertError;
 
-        for (const n of notifs) {
-          try {
-            await sendPushToUser(n.user_id, {
-              notification: {
-                title: n.title,
-                body: n.title,
-                data: { link: n.link, category: 'standing_change', championshipId },
-                icon: '/favicon.ico',
-                badge: '/favicon.ico',
-                vibrate: [200, 100, 200]
-              }
-            });
-          } catch (err) {
+        await Promise.allSettled(notifs.map(n =>
+          sendPushToUser(n.user_id, {
+            notification: {
+              title: n.title,
+              body: n.title,
+              data: { link: n.link, category: 'standing_change', championshipId },
+              icon: '/favicon.ico',
+              badge: '/favicon.ico',
+              vibrate: [200, 100, 200]
+            }
+          }).catch(err => {
             console.error('Failed to send standing change push:', err);
-          }
-        }
+          })
+        ));
       } catch (err) {
         console.error('Failed to send standing change notifications:', err);
       }
-    })();
+    })() : Promise.resolve();
     await standingChangeNotifications;
 
     await upsertStandingsRun({
@@ -361,7 +377,7 @@ async function calculateAndPersistStandings(championshipId, calendarId, { force 
         last_error: null
     });
 
-    try {
+    if (notify) try {
       const { data: cal } = await db
         .from('calendar')
         .select('race_id(name)')
@@ -395,31 +411,52 @@ async function calculateAndPersistStandings(championshipId, calendarId, { force 
       console.error('Failed to send score update notification:', err);
     }
 
-    await standingChangeNotifications;
+    return { ok: true, runStatus, results, scoringContext: effectiveScoringContext };
+}
 
-    return { ok: true, results, scoringContext: effectiveScoringContext };
+function toFiniteNumber(value) {
+    if (value === null || value === undefined || value === '') {
+        return null;
+    }
+    const num = Number(value);
+    return Number.isFinite(num) ? num : null;
+}
+
+function toPositiveNumber(value) {
+    const num = toFiniteNumber(value);
+    return num !== null && num > 0 ? num : null;
+}
+
+function getMotoGPPoints(position) {
+    const table = {
+        1: 25, 2: 20, 3: 16, 4: 13, 5: 11,
+        6: 10, 7: 9, 8: 8, 9: 7, 10: 6,
+        11: 5, 12: 4, 13: 3, 14: 2, 15: 1
+    };
+    const pos = toPositiveNumber(position);
+    return pos !== null ? (table[pos] ?? 0) : 0;
 }
 
 function hasQualifyingResults(motogpResults) {
     return (motogpResults || []).some(result =>
-        Number.isFinite(Number(result?.qualifying_scoring_position)) ||
-        Number.isFinite(Number(result?.qualifying_position)) ||
-        Number.isFinite(Number(result?.qualifying_scoring_points)) && Number(result?.qualifying_scoring_points) > 0 ||
-        Number.isFinite(Number(result?.qualifying_points)) && Number(result?.qualifying_points) > 0
+        toPositiveNumber(result?.qualifying_scoring_position) !== null ||
+        toPositiveNumber(result?.qualifying_position) !== null ||
+        (toFiniteNumber(result?.qualifying_scoring_points) ?? 0) > 0 ||
+        (toFiniteNumber(result?.qualifying_points) ?? 0) > 0
     );
 }
 
 function hasSprintResults(motogpResults) {
     return (motogpResults || []).some(result =>
-        Number.isFinite(Number(result?.sprint_position)) ||
-        Number.isFinite(Number(result?.sprint_points)) && Number(result?.sprint_points) > 0
+        toPositiveNumber(result?.sprint_position) !== null ||
+        (toFiniteNumber(result?.sprint_points) ?? 0) > 0
     );
 }
 
 function hasRaceResults(motogpResults) {
     return (motogpResults || []).some(result =>
-        Number.isFinite(Number(result?.race_position)) ||
-        Number.isFinite(Number(result?.race_points)) && Number(result?.race_points) > 0
+        toPositiveNumber(result?.race_position) !== null ||
+        (toFiniteNumber(result?.race_points) ?? 0) > 0
     );
 }
 
@@ -486,14 +523,26 @@ function calculateRaceScores({
     scoringContext
 }) {
     const lineupByUser = new Map(lineups.map(lineup => [normalizeUserId(lineup.user_id), lineup]));
-    const raceBetByUser = new Map(raceBets.map(bet => [normalizeUserId(bet.user_id), bet]));
-    const sprintBetByUser = new Map(sprintBets.map(bet => [normalizeUserId(bet.user_id), bet]));
+    const raceBetsByUser = new Map();
+    for (const bet of raceBets) {
+        const uid = normalizeUserId(bet.user_id);
+        if (!raceBetsByUser.has(uid)) raceBetsByUser.set(uid, []);
+        raceBetsByUser.get(uid).push(bet);
+    }
+    const sprintBetsByUser = new Map();
+    for (const bet of sprintBets) {
+        const uid = normalizeUserId(bet.user_id);
+        if (!sprintBetsByUser.has(uid)) sprintBetsByUser.set(uid, []);
+        sprintBetsByUser.get(uid).push(bet);
+    }
     const resultByRider = new Map(motogpResults.map(result => [normalizeEntityId(result.rider_id), result]));
     const rawResults = fantasyTeams.map(team => {
         const userId = normalizeUserId(team.user_id?.id);
         const lineup = lineupByUser.get(userId);
-        const raceBet = raceBetByUser.get(userId);
-        const sprintBet = sprintBetByUser.get(userId);
+        const userRaceBets = raceBetsByUser.get(userId) || [];
+        const userSprintBets = sprintBetsByUser.get(userId) || [];
+        const raceBet = userRaceBets[0] || null;
+        const sprintBet = userSprintBets[0] || null;
         const hasManualLineup = Boolean(lineup) && !lineup.automatically_inserted;
 
         const qualifyingResult = lineup?.qualifying_rider_id?.id
@@ -515,24 +564,31 @@ function calculateRaceScores({
         const raceScore = scoringContext.raceSettled
             ? getRacePoints(raceResult)
             : 0;
-        const sprintBetScore = Number(sprintBet?.points || 0);
-        const raceBetScore = Number(raceBet?.points || 0);
-        const effectiveRaceBetScore = hasManualLineup ? raceBetScore : Math.min(raceBetScore, 15);
+        const sprintBetScore = userSprintBets.reduce((sum, b) => sum + Number(b?.points || 0), 0);
+        const raceBetScore = userRaceBets.reduce((sum, b) => sum + Number(b?.points || 0), 0);
 
         const sprintBetDelta = scoringContext.sprintSettled
-            ? calculateBetDelta(
-                sprintBet?.position,
-                sprintBetResult?.sprint_position,
-                sprintBetScore
-            )
+            ? userSprintBets.reduce((sum, bet) => {
+                const res = bet?.rider_id ? resultByRider.get(normalizeEntityId(bet.rider_id)) : null;
+                return sum + calculateBetDelta(bet?.position, res?.sprint_position, Number(bet?.points || 0));
+            }, 0)
             : 0;
-        const raceBetDelta = scoringContext.raceSettled
-            ? calculateBetDelta(
-                raceBet?.position,
-                raceBetResult?.race_position,
-                effectiveRaceBetScore
-            )
-            : 0;
+
+        let raceBetDelta = 0;
+        if (scoringContext.raceSettled) {
+            let remainingNoLineupCap = 15;
+            for (const bet of userRaceBets) {
+                const rawStake = Number(bet?.points || 0);
+                const stake = hasManualLineup
+                    ? rawStake
+                    : Math.min(rawStake, Math.max(remainingNoLineupCap, 0));
+                if (!hasManualLineup) {
+                    remainingNoLineupCap -= stake;
+                }
+                const res = bet?.rider_id ? resultByRider.get(normalizeEntityId(bet.rider_id)) : null;
+                raceBetDelta += calculateBetDelta(bet?.position, res?.race_position, stake);
+            }
+        }
 
         const ownScore = qualifyingScore + raceScore + sprintBetDelta + raceBetDelta;
 
@@ -573,7 +629,7 @@ function calculateRaceScores({
             sprint_bet_delta: sprintBetDelta,
             race_bet_score: raceBetScore,
             race_bet_delta: raceBetDelta,
-            has_race_bet: Boolean(raceBet),
+            has_race_bet: userRaceBets.length > 0,
             own_score: ownScore,
             score: ownScore
         };
@@ -618,8 +674,8 @@ function calculateNoLineupBetScore(result, fallbackScore) {
 function getRacePoints(result) {
     if (!result) return 0;
 
-    const explicitPoints = Number(result.race_points);
-    if (Number.isFinite(explicitPoints)) {
+    const explicitPoints = toFiniteNumber(result.race_points);
+    if (explicitPoints !== null) {
         return explicitPoints;
     }
 
@@ -627,17 +683,17 @@ function getRacePoints(result) {
 }
 
 function calculateBetDelta(selectedPosition, actualPosition, betScore) {
-    const selected = Number(selectedPosition);
-    const actual = Number(actualPosition);
-    const score = Number(betScore || 0);
+    const selected = toPositiveNumber(selectedPosition);
+    const score = toFiniteNumber(betScore) ?? 0;
 
-    if (!Number.isFinite(selected) || !Number.isFinite(score) || score === 0) {
+    if (selected === null || score === 0) {
         return 0;
     }
-    if (!Number.isFinite(actual)) {
+    if (actualPosition === undefined) {
         return 0;
     }
-    if (Number.isFinite(actual) && (selected === actual || selected === (actual - 1))) {
+    const actual = toPositiveNumber(actualPosition);
+    if (actual !== null && (selected === actual || selected === (actual - 1))) {
         return score;
     }
     return -Math.floor(score / 2);
@@ -658,11 +714,14 @@ function buildAggregatedStandings(championshipId, fantasyTeams, entries) {
             championship_id: championshipId,
             score: scoreByUser.get(normalizeUserId(team.user_id?.id)) || 0
         }))
-        .sort((a, b) => b.score - a.score)
-        .map((standing, index) => ({
-            ...standing,
-            position: index + 1
-        }));
+        .sort((a, b) => (b.score - a.score) || String(a.user_id || '').localeCompare(String(b.user_id || '')))
+        .reduce((acc, standing, index) => {
+            const position = (index > 0 && standing.score === acc[index - 1].score)
+                ? acc[index - 1].position
+                : index + 1;
+            acc.push({ ...standing, position });
+            return acc;
+        }, []);
 }
 
 function normalizeUserId(userId) {
@@ -1069,6 +1128,7 @@ async function loadPreviousCalendarId(championshipId, calendarId) {
             .from('calendar')
             .select('id,event_date')
             .eq('championship_id', championshipId)
+            .eq('cancelled', false)
             .lt('event_date', currentRace.event_date)
             .order('event_date', { ascending: false })
             .limit(1)
@@ -1225,36 +1285,32 @@ async function syncBetOutcomes(championshipId, calendarId, sprintBets, raceBets,
         }) : [];
 
         if (sprintUpdates.length > 0) {
-            for (const update of sprintUpdates) {
-                const { error } = await db
-                    .from('sprint_bets')
-                    .update({
-                        outcome: update.outcome,
-                        modified_at: update.modified_at
-                    })
-                    .eq('id', update.id);
-
-                if (error) {
-                    console.error('Error syncing sprint bet outcomes:', error);
-                    return false;
-                }
+            const sprintResults = await Promise.all(
+                sprintUpdates.map(update =>
+                    db.from('sprint_bets')
+                        .update({ outcome: update.outcome, modified_at: update.modified_at })
+                        .eq('id', update.id)
+                )
+            );
+            const failedSprint = sprintResults.find(r => r.error);
+            if (failedSprint) {
+                console.error('Error syncing sprint bet outcomes:', failedSprint.error);
+                return false;
             }
         }
 
         if (raceUpdates.length > 0) {
-            for (const update of raceUpdates) {
-                const { error } = await db
-                    .from('race_bets')
-                    .update({
-                        outcome: update.outcome,
-                        modified_at: update.modified_at
-                    })
-                    .eq('id', update.id);
-
-                if (error) {
-                    console.error('Error syncing race bet outcomes:', error);
-                    return false;
-                }
+            const raceResults = await Promise.all(
+                raceUpdates.map(update =>
+                    db.from('race_bets')
+                        .update({ outcome: update.outcome, modified_at: update.modified_at })
+                        .eq('id', update.id)
+                )
+            );
+            const failedRace = raceResults.find(r => r.error);
+            if (failedRace) {
+                console.error('Error syncing race bet outcomes:', failedRace.error);
+                return false;
             }
         }
 
@@ -1274,10 +1330,10 @@ async function syncBetOutcomes(championshipId, calendarId, sprintBets, raceBets,
 }
 
 function isSuccessfulBet(selectedPosition, actualPosition) {
-    const selected = Number(selectedPosition);
-    const actual = Number(actualPosition);
+    const selected = toPositiveNumber(selectedPosition);
+    const actual = toPositiveNumber(actualPosition);
 
-    if (!Number.isFinite(selected) || !Number.isFinite(actual)) {
+    if (selected === null || actual === null) {
         return false;
     }
 

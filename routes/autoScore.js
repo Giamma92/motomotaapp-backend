@@ -1,38 +1,47 @@
 const express = require('express');
+const crypto = require('crypto');
 const router = express.Router();
 const jwt = require('jsonwebtoken');
 const { runCheck, getStatus } = require('../services/autoScoreScheduler');
 
-// Helper to verify authorization (CRON_SECRET header/query OR Admin JWT)
+function safeCompareSecret(provided, expected) {
+    if (!provided || !expected || typeof provided !== 'string' || typeof expected !== 'string') {
+        return false;
+    }
+    const providedBuf = Buffer.from(provided, 'utf8');
+    const expectedBuf = Buffer.from(expected, 'utf8');
+    if (providedBuf.length !== expectedBuf.length) {
+        return false;
+    }
+    return crypto.timingSafeEqual(providedBuf, expectedBuf);
+}
+
+// Helper to verify authorization (CRON_SECRET header/Bearer OR Admin JWT)
 function verifyCronAuth(req) {
     const cronSecret = process.env.CRON_SECRET;
-
-    // 1) Vercel Cron header
-    if (req.headers['x-vercel-cron']) {
-        return true;
-    }
-
-    // 2) Secret token in header or query
-    const providedSecret = req.headers['x-cron-secret'] || req.query.secret;
-    if (cronSecret && providedSecret && providedSecret === cronSecret) {
-        return true;
-    }
-
-    // 3) JWT token with Admin role
     const authHeader = req.headers.authorization;
-    if (authHeader && authHeader.startsWith('Bearer ')) {
-        const token = authHeader.split(' ')[1];
+    const bearerToken = authHeader && authHeader.startsWith('Bearer ')
+        ? authHeader.slice(7).trim()
+        : null;
+
+    // 1) Secret token via x-cron-secret header or Authorization: Bearer <CRON_SECRET>
+    if (cronSecret) {
+        if (safeCompareSecret(req.headers['x-cron-secret'], cronSecret)) {
+            return true;
+        }
+        if (safeCompareSecret(bearerToken, cronSecret)) {
+            return true;
+        }
+    }
+
+    // 2) JWT token with Admin role (HS256 pinned)
+    if (bearerToken) {
         try {
-            const decoded = jwt.verify(token, process.env.JWT_SECRET);
+            const decoded = jwt.verify(bearerToken, process.env.JWT_SECRET, { algorithms: ['HS256'] });
             if (decoded && Array.isArray(decoded.roles) && decoded.roles.includes('Admin')) {
                 return true;
             }
         } catch (_) {}
-    }
-
-    // 4) In local development (no CRON_SECRET configured)
-    if (!cronSecret && (process.env.NODE_ENV !== 'production' || !process.env.VERCEL)) {
-        return true;
     }
 
     return false;
@@ -52,7 +61,8 @@ router.get('/cron/auto-score', async (req, res) => {
         const result = await runCheck({ force, targetCalendarId });
         return res.json(result);
     } catch (err) {
-        return res.status(500).json({ error: err.message });
+        console.error('[autoScore] Error executing cron check:', err);
+        return res.status(500).json({ error: 'Internal server error' });
     }
 });
 
@@ -70,13 +80,17 @@ router.post('/cron/auto-score/run', async (req, res) => {
         const result = await runCheck({ force, targetCalendarId });
         return res.json(result);
     } catch (err) {
-        return res.status(500).json({ error: err.message });
+        console.error('[autoScore] Error executing manual run:', err);
+        return res.status(500).json({ error: 'Internal server error' });
     }
 });
 
 // GET /api/cron/auto-score/status
 // Status of the auto-score service
 router.get('/cron/auto-score/status', (req, res) => {
+    if (!verifyCronAuth(req)) {
+        return res.status(401).json({ error: 'Unauthorized' });
+    }
     const status = getStatus();
     return res.json(status);
 });

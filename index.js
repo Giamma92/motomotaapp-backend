@@ -6,8 +6,26 @@ const app = express();
 const port = process.env.PORT || 3000;
 
 // Middleware
-app.use(cors());
-app.use(express.json());
+const allowedOrigins = new Set([
+  'https://motomotagp.web.app',
+  'https://motomotagp.firebaseapp.com',
+  'https://motomota.web.app',
+  'https://motomota.firebaseapp.com',
+  ...(process.env.CORS_ORIGINS ? process.env.CORS_ORIGINS.split(',').map(s => s.trim()).filter(Boolean) : [])
+]);
+app.use(cors({
+  origin(origin, callback) {
+    if (!origin) return callback(null, true);
+    if (
+      allowedOrigins.has(origin) ||
+      /^https?:\/\/(localhost|127\.0\.0\.1|192\.168\.\d+\.\d+)(:\d+)?$/.test(origin)
+    ) {
+      return callback(null, true);
+    }
+    return callback(null, false);
+  }
+}));
+app.use(express.json({ limit: '2mb' }));
 
 // route import (you can structure routes into separate files)
 const authRoutes = require('./routes/auth');
@@ -75,6 +93,10 @@ app.use((err, req, res, next) => {
   console.error('Unhandled error:', err);
   if (res.headersSent) {
     return next(err);
+  }
+  const status = Number(err.status || err.statusCode);
+  if (Number.isInteger(status) && status >= 400 && status < 500) {
+    return res.status(status).json({ error: status === 413 ? 'Payload too large' : (err.type === 'entity.parse.failed' ? 'Invalid JSON payload' : 'Bad request') });
   }
   res.status(500).json({ error: 'Internal server error' });
 });

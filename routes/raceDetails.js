@@ -8,6 +8,7 @@ const { getAlias, attachAliases } = require('../services/userMetaService');
 const {
     DEFAULT_CHAMPIONSHIP_TIMEZONE,
     formatSqlTimestamp,
+    getChampionshipWindow,
     normalizeTimeZone
 } = require('../utils/championshipTime');
 
@@ -153,14 +154,67 @@ router.get('/championship/:championship_id/race-details/:calendar_id', authMiddl
             return res.status(500).json({ error: motogpResultsError.message });
         }
 
+        let filteredLineups = lineups || [];
+        let filteredSprints = sprints || [];
+        let filteredBets = bets || [];
+        const isAdmin = Array.isArray(req.roles) && req.roles.includes('Admin');
+
+        if (allUsers && !isAdmin) {
+            const { data: configRow } = await db
+                .from('configuration')
+                .select('timezone')
+                .eq('championship_id', championshipId)
+                .maybeSingle();
+            const tz = normalizeTimeZone(configRow?.timezone || DEFAULT_CHAMPIONSHIP_TIMEZONE);
+
+            let calQuery = db
+                .from('calendar')
+                .select('id, event_date, qualifications_time, sprint_time, event_time')
+                .eq('championship_id', championshipId);
+            if (!allCalendar) {
+                calQuery = calQuery.eq('id', calendarId);
+            }
+            const { data: calRows, error: calErr } = await calQuery;
+            if (calErr) {
+                console.error('Error fetching calendar rows for visibility check:', calErr);
+                return res.status(500).json({ error: 'Internal server error' });
+            }
+
+            const windowByCalendarId = new Map();
+            for (const row of (calRows || [])) {
+                windowByCalendarId.set(Number(row.id), getChampionshipWindow(row, tz));
+            }
+
+            const now = new Date();
+            const getCalId = (item) => Number(item?.calendar_id?.id ?? item?.calendar_id);
+
+            filteredLineups = filteredLineups.filter(item => {
+                if (item?.user_id?.id === user_id) return true;
+                const win = windowByCalendarId.get(getCalId(item));
+                return Boolean(win?.lineupsEnd && now > win.lineupsEnd);
+            });
+
+            filteredSprints = filteredSprints.filter(item => {
+                if (item?.user_id?.id === user_id) return true;
+                const win = windowByCalendarId.get(getCalId(item));
+                return Boolean(win?.sprintBetEnd && now >= win.sprintBetEnd);
+            });
+
+            filteredBets = filteredBets.filter(item => {
+                if (item?.user_id?.id === user_id) return true;
+                const win = windowByCalendarId.get(getCalId(item));
+                return Boolean(win?.raceBetEnd && now > win.raceBetEnd);
+            });
+        }
+
         await Promise.all([
-            attachAliases(lineups, l => l?.user_id?.id),
-            attachAliases(sprints, s => s?.user_id?.id),
-            attachAliases(bets, b => b?.user_id?.id)
+            attachAliases(filteredLineups, l => l?.user_id?.id),
+            attachAliases(filteredSprints, s => s?.user_id?.id),
+            attachAliases(filteredBets, b => b?.user_id?.id)
         ]);
 
         // Return the combined results
-        res.json({ lineups, sprints, bets, motogpResults });
+        res.json({ lineups: filteredLineups, sprints: filteredSprints, bets: filteredBets, motogpResults });
         } 
         catch (err) {
             console.error('Unexpected error:', err);
@@ -172,7 +226,7 @@ router.get('/championship/:championship_id/race-details/:calendar_id', authMiddl
  * GET /api/championship/:championship_id/races/:calendar_id/fill-missing-lineups
  * Copy each missing user's latest available lineup before the current race.
  */
-router.get('/championship/:championship_id/races/:calendar_id/fill-missing-lineups', authMiddleware, authorizeRoles('Admin'), async (req, res) => {
+async function handleFillMissingLineups(req, res) {
     try {
         const championshipId = req.params.championship_id;
         const calendarId = req.params.calendar_id;
@@ -181,8 +235,9 @@ router.get('/championship/:championship_id/races/:calendar_id/fill-missing-lineu
         const { data: currRace, error: currErr } = await db
             .from('calendar')
             .select('id,event_date,cancelled')
+            .eq('championship_id', championshipId)
             .eq('id', calendarId)
-            .single();
+            .maybeSingle();
         if (currErr || !currRace) return res.status(404).json({ error: 'Current race not found' });
         if (currRace.cancelled) return res.status(400).json({ error: 'Race has been cancelled.' });
     
@@ -280,14 +335,10 @@ router.get('/championship/:championship_id/races/:calendar_id/fill-missing-lineu
         console.error(e);
         return res.status(500).json({ error: 'Internal server error' });
     }
-});
+}
 
-// POST alias for fill-missing-lineups
-router.post('/championship/:championship_id/races/:calendar_id/fill-missing-lineups', authMiddleware, authorizeRoles('Admin'), async (req, res) => {
-    const { championship_id, calendar_id } = req.params;
-    req.url = `/championship/${championship_id}/races/${calendar_id}/fill-missing-lineups`;
-    router.handle(req, res);
-});
+router.get('/championship/:championship_id/races/:calendar_id/fill-missing-lineups', authMiddleware, authorizeRoles('Admin'), handleFillMissingLineups);
+router.post('/championship/:championship_id/races/:calendar_id/fill-missing-lineups', authMiddleware, authorizeRoles('Admin'), handleFillMissingLineups);
 
 // GET /api/championship/:championship_id/races/:calendar_id/submission-status
 // Detailed overview of who has and has not submitted lineups and bets for a round
@@ -314,6 +365,9 @@ router.get('/championship/:championship_id/races/:calendar_id/submission-status'
         ]);
 
         if (teamsRes.error) return res.status(500).json({ error: teamsRes.error.message });
+        if (lineupsRes.error) return res.status(500).json({ error: lineupsRes.error.message });
+        if (sprintBetsRes.error) return res.status(500).json({ error: sprintBetsRes.error.message });
+        if (raceBetsRes.error) return res.status(500).json({ error: raceBetsRes.error.message });
 
         const teams = teamsRes.data || [];
         const lineups = lineupsRes.data || [];
@@ -322,8 +376,10 @@ router.get('/championship/:championship_id/races/:calendar_id/submission-status'
 
         const status = teams.map(t => {
             const lineup = lineups.find(l => l.user_id === t.user_id);
-            const sprintBet = sprintBets.find(s => s.user_id === t.user_id);
-            const raceBet = raceBets.find(b => b.user_id === t.user_id);
+            const userSprintBets = sprintBets.filter(s => s.user_id === t.user_id);
+            const userRaceBets = raceBets.filter(b => b.user_id === t.user_id);
+            const sprintBet = userSprintBets[0] || null;
+            const raceBet = userRaceBets[0] || null;
 
             return {
                 userId: t.user_id,
@@ -332,11 +388,13 @@ router.get('/championship/:championship_id/races/:calendar_id/submission-status'
                 teamName: t.name,
                 hasLineup: !!lineup,
                 lineup: lineup || null,
-                hasSprintBet: !!sprintBet,
-                sprintBet: sprintBet || null,
-                hasRaceBet: !!raceBet,
-                raceBet: raceBet || null,
-                isFullySubmitted: !!lineup && !!sprintBet && !!raceBet
+                hasSprintBet: userSprintBets.length > 0,
+                sprintBet,
+                sprintBets: userSprintBets,
+                hasRaceBet: userRaceBets.length > 0,
+                raceBet,
+                raceBets: userRaceBets,
+                isFullySubmitted: !!lineup && userSprintBets.length > 0 && userRaceBets.length > 0
             };
         });
 
@@ -363,16 +421,19 @@ router.post('/championship/:championship_id/races/:calendar_id/fill-missing-bets
         const { data: currRace, error: raceErr } = await db
             .from('calendar')
             .select('id, event_date, cancelled')
+            .eq('championship_id', championship_id)
             .eq('id', calendar_id)
-            .single();
+            .maybeSingle();
 
-        if (raceErr || !currRace) return res.status(404).json({ error: 'Race not found' });
+        if (raceErr) return res.status(500).json({ error: 'Internal server error' });
+        if (!currRace) return res.status(404).json({ error: 'Race not found' });
         if (currRace.cancelled) return res.status(400).json({ error: 'Race is cancelled' });
 
-        const { data: teams } = await db
+        const { data: teams, error: teamsErr } = await db
             .from('fantasy_teams')
             .select('user_id')
             .eq('championship_id', championship_id);
+        if (teamsErr) return res.status(500).json({ error: 'Internal server error' });
 
         const allUserIds = (teams || []).map(t => t.user_id).filter(Boolean);
 
@@ -380,6 +441,10 @@ router.post('/championship/:championship_id/races/:calendar_id/fill-missing-bets
             db.from('sprint_bets').select('user_id').eq('championship_id', championship_id).eq('calendar_id', calendar_id),
             db.from('race_bets').select('user_id').eq('championship_id', championship_id).eq('calendar_id', calendar_id)
         ]);
+        if (existingSprintRes.error || existingRaceRes.error) {
+            console.error('Error fetching existing bets for fill-missing-bets:', existingSprintRes.error || existingRaceRes.error);
+            return res.status(500).json({ error: 'Internal server error' });
+        }
 
         const sprintUserIds = new Set((existingSprintRes.data || []).map(r => r.user_id));
         const raceUserIds = new Set((existingRaceRes.data || []).map(r => r.user_id));

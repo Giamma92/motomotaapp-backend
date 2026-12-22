@@ -3,11 +3,66 @@ const router = express.Router();
 const db = require('../models/db'); // Your PostgreSQL connection pool
 const jwt = require('jsonwebtoken');
 const authMiddleware = require('../middleware/authMiddleware');
+const { verifyPassword, hashPasswordFromDigest } = require('../utils/password');
+
+const LOGIN_WINDOW_MS = 15 * 60 * 1000;
+const MAX_ATTEMPTS_PER_USER_IP = 20;
+const MAX_ATTEMPTS_PER_IP = 50;
+const loginAttempts = new Map();
+
+function pruneAttempts(now) {
+    for (const [key, timestamps] of loginAttempts.entries()) {
+        const recent = timestamps.filter(ts => now - ts < LOGIN_WINDOW_MS);
+        if (recent.length === 0) {
+            loginAttempts.delete(key);
+        } else {
+            loginAttempts.set(key, recent);
+        }
+    }
+}
+
+function getAttemptCount(key, now) {
+    const timestamps = loginAttempts.get(key);
+    if (!timestamps) return 0;
+    const recent = timestamps.filter(ts => now - ts < LOGIN_WINDOW_MS);
+    if (recent.length === 0) {
+        loginAttempts.delete(key);
+        return 0;
+    }
+    loginAttempts.set(key, recent);
+    return recent.length;
+}
+
+function recordFailedAttempt(key, now) {
+    const timestamps = loginAttempts.get(key) || [];
+    timestamps.push(now);
+    loginAttempts.set(key, timestamps);
+}
 
 // POST /api/login
 router.post('/login', async (req, res) => {
     console.log("New login request");
-    const { username, password: clientHashedPassword } = req.body;
+    const { username, password, encoding } = req.body || {};
+
+    if (!username || typeof username !== 'string' || !password || typeof password !== 'string') {
+        return res.status(400).json({ error: 'Username and password are required' });
+    }
+
+    const now = Date.now();
+    if (loginAttempts.size > 1000) {
+        pruneAttempts(now);
+    }
+
+    const ip = req.ip || req.socket?.remoteAddress || 'unknown';
+    const ipKey = `ip:${ip}`;
+    const userIpKey = `user:${ip}:${username}`;
+
+    if (
+        getAttemptCount(userIpKey, now) >= MAX_ATTEMPTS_PER_USER_IP ||
+        getAttemptCount(ipKey, now) >= MAX_ATTEMPTS_PER_IP
+    ) {
+        return res.status(429).json({ error: 'Too many login attempts. Please try again later.' });
+    }
 
     try {
         // 🔹 Query the user by username
@@ -15,20 +70,29 @@ router.post('/login', async (req, res) => {
             .from('users')
             .select('*')
             .eq('id', username)
-            .single();
+            .maybeSingle();
 
-        if (error) return res.status(500).json({ error: error.message });
+        if (error) {
+            console.error('Login DB error:', error);
+            return res.status(500).json({ error: 'Internal server error' });
+        }
 
         if (!user) {
-            console.log("No user found: " + username);
+            recordFailedAttempt(userIpKey, now);
+            recordFailedAttempt(ipKey, now);
             return res.status(401).json({ error: 'Invalid username or password' });
         }
 
-        // 🔹 Compare the received hashed password with the stored hash
-        if (clientHashedPassword !== user.password) {
-            console.log("Invalid password for user: " + username);
+        const isPlain = encoding === 'plain';
+        const { valid, needsUpgrade, digest } = verifyPassword(password, user.password, isPlain);
+
+        if (!valid) {
+            recordFailedAttempt(userIpKey, now);
+            recordFailedAttempt(ipKey, now);
             return res.status(401).json({ error: 'Invalid username or password' });
         }
+
+        loginAttempts.delete(userIpKey);
 
         // 🔹 Fetch user roles
         const { data: roles, error: rolesError } = await db
@@ -41,10 +105,15 @@ router.post('/login', async (req, res) => {
             return res.status(500).json({ error: 'Failed to fetch user roles' });
         }
 
-        // 🔹 Update last_access timestamp
+        // 🔹 Update last_access timestamp (and transparently upgrade legacy hash to scrypt_v1)
+        const userUpdate = { last_access: new Date().toISOString() };
+        if (needsUpgrade && digest) {
+            userUpdate.password = hashPasswordFromDigest(digest);
+        }
+
         const { error: updateError } = await db
             .from('users')
-            .update({ last_access: new Date().toISOString() })
+            .update(userUpdate)
             .eq('id', username);
 
         if (updateError) {
@@ -97,7 +166,7 @@ router.post('/refresh-token', authMiddleware, async (req, res) => {
             .from('users')
             .select('*')
             .eq('id', username)
-            .single();
+            .maybeSingle();
 
         if (error || !user) {
             return res.status(401).json({ error: 'User not found' });

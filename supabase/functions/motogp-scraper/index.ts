@@ -110,7 +110,11 @@ async function scrapePage(
  * Insert a log record into function_logs; ignore errors silently.
  */
 async function logToSupabase(supabase: any, level: string, message: string) {
-  await supabase.from("function_logs").insert({ level, message }).catch(() => {});
+  try {
+    await supabase.from("function_logs").insert({ level, message });
+  } catch {
+    // ignore logging errors
+  }
 }
 
 export default async function handler(req: Request): Promise<Response> {
@@ -180,13 +184,20 @@ export default async function handler(req: Request): Promise<Response> {
 
   // Connect once to Browserless and scrape all four pages concurrently
   const browser = await puppeteer.connect({ browserWSEndpoint: browserlessWs });
-  const [q1Data, q2Data, sprData, racData] = await Promise.all([
-    scrapePage(browser, `${baseUrl}/q1/classification`),
-    scrapePage(browser, `${baseUrl}/q2/classification`),
-    scrapePage(browser, `${baseUrl}/spr/classification`),
-    scrapePage(browser, `${baseUrl}/rac/classification`)
-  ]);
-  await browser.close();
+  let q1Data: ClassificationRow[] = [];
+  let q2Data: ClassificationRow[] = [];
+  let sprData: ClassificationRow[] = [];
+  let racData: ClassificationRow[] = [];
+  try {
+    [q1Data, q2Data, sprData, racData] = await Promise.all([
+      scrapePage(browser, `${baseUrl}/q1/classification`),
+      scrapePage(browser, `${baseUrl}/q2/classification`),
+      scrapePage(browser, `${baseUrl}/spr/classification`),
+      scrapePage(browser, `${baseUrl}/rac/classification`)
+    ]);
+  } finally {
+    await browser.close();
+  }
 
   // Aggregate partial results
   const partials: PartialResult[] = [];

@@ -1,6 +1,16 @@
 const db = require('../models/db');
 const { sendPushToMultipleUsers } = require('./pushNotificationService');
 
+const ALLOWED_NOTIFICATION_CATEGORIES = new Set([
+  'lineup',
+  'race_bet',
+  'sprint_bet',
+  'score_update',
+  'standing_change',
+  'race_cancelled',
+  'general'
+]);
+
 async function createNotification({ userId, championshipId, category, title, body, type = 'info', link = null }) {
   const { data, error } = await db
     .from('notifications')
@@ -30,7 +40,6 @@ async function deleteOldNotifications(hoursOld = 24) {
 }
 
 async function getNotifications(userId, { unreadOnly = false, limit = 50, offset = 0 } = {}) {
-  deleteOldNotifications(24).catch(() => {});
 
   let query = db
     .from('notifications')
@@ -90,6 +99,10 @@ async function markAllAsRead(userId) {
  */
 async function filterByNotificationSettings(userIds, championshipId, category) {
   if (!userIds || userIds.length === 0) return [];
+  if (!ALLOWED_NOTIFICATION_CATEGORIES.has(category)) {
+    console.warn('Invalid notification category requested:', category);
+    return userIds;
+  }
 
   const { data, error } = await db
     .from('user_notification_settings')
@@ -195,6 +208,8 @@ async function upsertNotificationSettings(userId, championshipId, settings) {
     user_id: userId,
     championship_id: championshipId,
     lineup: settings.lineup ?? true,
+    race_bet: settings.race_bet ?? true,
+    sprint_bet: settings.sprint_bet ?? true,
     score_update: settings.score_update ?? true,
     standing_change: settings.standing_change ?? true,
     race_cancelled: settings.race_cancelled ?? true,
@@ -221,5 +236,6 @@ module.exports = {
   filterByNotificationSettings,
   getNotificationSettings,
   upsertNotificationSettings,
-  deleteReadNotifications
+  deleteReadNotifications,
+  deleteOldNotifications
 };

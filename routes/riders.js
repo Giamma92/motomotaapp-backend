@@ -255,7 +255,7 @@ router.post('/championship/:id/riders', authMiddleware, authorizeRoles('Admin'),
 
 // PUT update championship rider association
 router.put('/championship/:id/riders/:assoc_id', authMiddleware, authorizeRoles('Admin'), async (req, res) => {
-  const { assoc_id } = req.params;
+  const { id: championshipId, assoc_id } = req.params;
   const { rider_id, constructor_id } = req.body;
 
   try {
@@ -266,6 +266,7 @@ router.put('/championship/:id/riders/:assoc_id', authMiddleware, authorizeRoles(
     const { data, error } = await db
       .from('championship_riders')
       .update(updates)
+      .eq('championship_id', championshipId)
       .eq('id', assoc_id)
       .select(`
         id,
@@ -273,9 +274,10 @@ router.put('/championship/:id/riders/:assoc_id', authMiddleware, authorizeRoles(
         rider_id(id, first_name, last_name, number),
         constructor_id(id, name, nationality)
       `)
-      .single();
+      .maybeSingle();
 
     if (error) return res.status(500).json({ error: error.message });
+    if (!data) return res.status(404).json({ error: 'Rider association not found in this championship' });
     res.json(data);
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -284,14 +286,17 @@ router.put('/championship/:id/riders/:assoc_id', authMiddleware, authorizeRoles(
 
 // DELETE remove rider from championship
 router.delete('/championship/:id/riders/:assoc_id', authMiddleware, authorizeRoles('Admin'), async (req, res) => {
-  const { assoc_id } = req.params;
+  const { id: championshipId, assoc_id } = req.params;
   try {
-    const { error } = await db
+    const { data, error } = await db
       .from('championship_riders')
       .delete()
-      .eq('id', assoc_id);
+      .eq('championship_id', championshipId)
+      .eq('id', assoc_id)
+      .select('id');
 
     if (error) return res.status(500).json({ error: error.message });
+    if (!data || data.length === 0) return res.status(404).json({ error: 'Rider association not found in this championship' });
     res.json({ success: true, message: 'Rider removed from championship' });
   } catch (err) {
     res.status(500).json({ error: err.message });

@@ -24,6 +24,19 @@ function initWebPush() {
 initWebPush();
 
 async function saveSubscription(userId, subscription) {
+  const p256dh = subscription.keys?.p256dh || '';
+  const auth = subscription.keys?.auth || '';
+
+  // Remove any stale subscriptions for the same device endpoint owned by other users
+  const { error: cleanupError } = await db
+    .from('user_push_subscriptions')
+    .delete()
+    .eq('endpoint', subscription.endpoint)
+    .neq('user_id', userId);
+  if (cleanupError) {
+    console.error('Error cleaning stale endpoint subscriptions:', cleanupError);
+  }
+
   const { data: existing, error: existingError } = await db
     .from('user_push_subscriptions')
     .select('id')
@@ -36,15 +49,27 @@ async function saveSubscription(userId, subscription) {
     return null;
   }
 
-  if (existing) return existing;
+  if (existing) {
+    const { data: updated, error: updateError } = await db
+      .from('user_push_subscriptions')
+      .update({ p256dh, auth })
+      .eq('id', existing.id)
+      .select('id')
+      .single();
+    if (updateError) {
+      console.error('Error updating push subscription keys:', updateError);
+      return null;
+    }
+    return updated;
+  }
 
   const { data, error } = await db
     .from('user_push_subscriptions')
     .insert({
       user_id: userId,
       endpoint: subscription.endpoint,
-      p256dh: subscription.keys?.p256dh || '',
-      auth: subscription.keys?.auth || ''
+      p256dh,
+      auth
     })
     .select('id')
     .single();
@@ -122,11 +147,42 @@ async function sendPushToUser(userId, payload) {
 }
 
 async function sendPushToMultipleUsers(userIds, payload) {
-  if (!isPushEnabled() || userIds.length === 0) return false;
+  if (!isPushEnabled() || !userIds || userIds.length === 0) return false;
 
+  const { data: rows, error } = await db
+    .from('user_push_subscriptions')
+    .select('user_id, endpoint, p256dh, auth')
+    .in('user_id', userIds);
+
+  if (error) {
+    console.error('Error batch-fetching push subscriptions:', error);
+    return false;
+  }
+
+  if (!rows || rows.length === 0) return false;
+
+  const serializedPayload = JSON.stringify(payload);
   const results = await Promise.allSettled(
-    userIds.map(userId => sendPushToUser(userId, payload))
+    rows.map(row => {
+      const sub = { endpoint: row.endpoint, keys: { p256dh: row.p256dh, auth: row.auth } };
+      return webpush.sendNotification(sub, serializedPayload).catch(err => {
+        const appleKeyMismatch = err.statusCode === 400 && /VapidPkHashMismatch/i.test(err.body || '');
+        if (err.statusCode === 410 || err.statusCode === 404 || err.statusCode === 403 || appleKeyMismatch) {
+          return { expired: true, userId: row.user_id, endpoint: row.endpoint };
+        }
+        console.error('Push send error:', err.message);
+        return null;
+      });
+    })
   );
+
+  const expiredCleanups = results
+    .filter(r => r.status === 'fulfilled' && r.value?.expired)
+    .map(r => deleteSubscription(r.value.userId, r.value.endpoint));
+
+  if (expiredCleanups.length > 0) {
+    await Promise.allSettled(expiredCleanups);
+  }
 
   return true;
 }

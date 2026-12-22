@@ -30,11 +30,28 @@ router.put('/championship/:championship_id/sprint_bet', authMiddleware, async (r
   if (!Number.isInteger(calendar_id) || !Number.isInteger(rider_id) || !Number.isInteger(position)) {
     return res.status(400).json({ error: 'calendar_id, rider_id and position must be integers.' });
   }
+  if (position < 1 || position > 40) {
+    return res.status(400).json({ error: 'Position must be between 1 and 40.' });
+  }
   if (!Number.isInteger(points) || points < 1) {
     return res.status(400).json({ error: 'Points must be a positive integer.' });
   }
 
   try {
+    const [{ data: teamRow, error: teamErr }, { data: riderRow, error: riderErr }] = await Promise.all([
+      db.from('fantasy_teams').select('id').eq('championship_id', championship_id).eq('user_id', user_id).maybeSingle(),
+      db.from('championship_riders').select('id').eq('championship_id', championship_id).eq('rider_id', rider_id).maybeSingle()
+    ]);
+    if (teamErr || riderErr) {
+      return res.status(500).json({ error: 'Internal server error' });
+    }
+    if (!teamRow) {
+      return res.status(403).json({ error: 'User does not have a fantasy team in this championship.' });
+    }
+    if (!riderRow) {
+      return res.status(400).json({ error: 'Rider does not belong to this championship.' });
+    }
+
     // Load sprint-specific bet limits from your configuration table
     const { data: config, error: configError } = await db
       .from('configuration')
@@ -173,7 +190,7 @@ router.get('/championship/:championship_id/sprint_bet/:calendar_id', authMiddlew
         query = query.eq('calendar_id', calendar_id);
       }
 
-      const { data, error } = await query.select();
+      const { data, error } = await query;
 
     if (error) {
       if (error.message.includes('No rows found')) {

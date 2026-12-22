@@ -45,11 +45,25 @@ router.get('/championship/:id/config', authMiddleware, async (req, res) => {
 router.post('/championship/:id/config', authMiddleware, authorizeRoles('Admin'), async (req, res) => {
   const championshipId = req.params.id;
   try {
+    const allowedFields = [
+      'session_timeout',
+      'bets_limit_points',
+      'bets_limit_sprint_points',
+      'bets_limit_driver',
+      'bets_limit_sprint_driver',
+      'bets_limit_race',
+      'bets_limit_sprint_race',
+      'formation_limit_driver'
+    ];
     const payload = {
-      ...req.body,
       championship_id: championshipId,
       timezone: normalizeTimeZone(req.body?.timezone || DEFAULT_CHAMPIONSHIP_TIMEZONE)
     };
+    for (const field of allowedFields) {
+      if (req.body && req.body[field] !== undefined) {
+        payload[field] = req.body[field];
+      }
+    }
 
     const { data, error } = await db
       .from('configuration')

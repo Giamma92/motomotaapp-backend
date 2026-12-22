@@ -42,13 +42,17 @@ router.get('/championship/:championship_id/fantasy_team', authMiddleware, async 
 // Returns all fantasy teams for the given championship id.
 router.get('/championship/:championship_id/fantasy_teams', authMiddleware, async (req, res) => {
   const championshipId = req.params.championship_id;
+  const isAdmin = Array.isArray(req.roles) && req.roles.includes('Admin');
+  const userSelect = isAdmin
+    ? 'user_id(id,email,first_name,last_name)'
+    : 'user_id(id,first_name,last_name)';
   
   try {
     const { data, error } = await db
       .from('fantasy_teams')
       .select(`id,
               name,
-              user_id(id,email,first_name,last_name),
+              ${userSelect},
               team_image,
               official_rider_1(id,first_name,last_name,number),
               official_rider_2(id,first_name,last_name,number),

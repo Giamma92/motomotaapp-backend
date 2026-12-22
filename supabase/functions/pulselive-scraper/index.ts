@@ -35,7 +35,11 @@ const GRID_POSITION_CANDIDATE_PATHS = [
 
 // Helper to log messages to function_logs
 async function logToSupabase(supabase: any, level: string, message: string) {
-  await supabase.from("function_logs").insert({ level, message }).catch(() => {});
+  try {
+    await supabase.from("function_logs").insert({ level, message });
+  } catch {
+    // ignore logging errors
+  }
 }
 
 // Helper to perform fetch with a timeout
@@ -96,15 +100,15 @@ export default async function handler(req: Request): Promise<Response> {
     .maybeSingle();
   const { data: calendar } = await supabase
     .from("calendar")
-    .select("race_id(country, short_name)")
+    .select("race_id(country)")
+    .eq("championship_id", championshipId)
     .eq("id", calendarId)
     .maybeSingle();
   if (!championship || !calendar || !calendar.race_id) {
     return new Response(JSON.stringify({ error: "Invalid championship or calendar" }), { status: 400 });
   }
   const year = championship.year;
-  // Use short_name if present, otherwise fall back to country ISO
-  const countryShort = (calendar.race_id.short_name || calendar.race_id.country?.iso || "").toUpperCase();
+  const countryShort = String(calendar.race_id.country || "").toUpperCase();
   if (!countryShort) {
     return new Response(JSON.stringify({ error: "Cannot determine race short name" }), { status: 400 });
   }
@@ -149,7 +153,18 @@ export default async function handler(req: Request): Promise<Response> {
   } catch {
     return new Response(JSON.stringify({ error: "Failed to fetch sessions" }), { status: 502 });
   }
-  const session = sessions.find((s: any) => (s.type || "").toUpperCase() === sessionType);
+  let session: any;
+  if (sessionType === "Q1" || sessionType === "Q2") {
+    const qNum = sessionType === "Q1" ? 1 : 2;
+    session = sessions.find(
+      (s: any) => String(s.type || "").toUpperCase() === "Q" && Number(s.number) === qNum
+    );
+  } else if (sessionType === "RAC") {
+    const racSessions = sessions.filter((s: any) => String(s.type || "").toUpperCase() === "RAC");
+    session = racSessions.sort((a: any, b: any) => (Number(b.number) || 0) - (Number(a.number) || 0))[0];
+  } else {
+    session = sessions.find((s: any) => String(s.type || "").toUpperCase() === sessionType);
+  }
   if (!session) {
     return new Response(
       JSON.stringify({ error: `Session type ${sessionType} not found for event` }),
@@ -238,9 +253,13 @@ export default async function handler(req: Request): Promise<Response> {
 
   // 7. Upsert into motogp_results
   if (upserts.length > 0) {
-    await supabase
+    const { error: upsertErr } = await supabase
       .from("motogp_results")
       .upsert(upserts, { onConflict: "championship_id,calendar_id,rider_id" });
+    if (upsertErr) {
+      await logToSupabase(supabase, "error", `Pulselive API upsert error: ${upsertErr.message}`);
+      return new Response(JSON.stringify({ error: "database upsert failed" }), { status: 500 });
+    }
     await logToSupabase(
       supabase,
       "info",

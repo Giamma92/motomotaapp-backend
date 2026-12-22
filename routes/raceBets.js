@@ -27,6 +27,9 @@ router.put('/championship/:championship_id/race_bet', authMiddleware, async (req
   if (!Number.isInteger(calendar_id) || !Number.isInteger(rider_id) || !Number.isInteger(position)) {
     return res.status(400).json({ error: 'calendar_id, rider_id and position must be integers.' });
   }
+  if (position < 1 || position > 40) {
+    return res.status(400).json({ error: 'Position must be between 1 and 40.' });
+  }
 
   // Ensure points is a positive integer
   points = parseInt(points, 10);
@@ -35,6 +38,20 @@ router.put('/championship/:championship_id/race_bet', authMiddleware, async (req
   }
 
   try {
+    const [{ data: teamRow, error: teamErr }, { data: riderRow, error: riderErr }] = await Promise.all([
+      db.from('fantasy_teams').select('id').eq('championship_id', championship_id).eq('user_id', user_id).maybeSingle(),
+      db.from('championship_riders').select('id').eq('championship_id', championship_id).eq('rider_id', rider_id).maybeSingle()
+    ]);
+    if (teamErr || riderErr) {
+      return res.status(500).json({ error: 'Internal server error' });
+    }
+    if (!teamRow) {
+      return res.status(403).json({ error: 'User does not have a fantasy team in this championship.' });
+    }
+    if (!riderRow) {
+      return res.status(400).json({ error: 'Rider does not belong to this championship.' });
+    }
+
     // Check lineup to disallow betting on your race rider
     const { data: lineup, error: lineupError } = await db
       .from('lineups')
@@ -161,7 +178,7 @@ router.get('/championship/:championship_id/race_bet/:calendar_id', authMiddlewar
       query = query.eq('calendar_id', calendar_id);
     }
 
-    const { data, error } = await query.select();
+    const { data, error } = await query;
 
     if (error) {
       if (error.message.includes('No rows found')) {

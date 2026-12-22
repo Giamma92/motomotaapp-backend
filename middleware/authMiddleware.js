@@ -19,7 +19,7 @@ const authMiddleware = (req, res, next) => {
   }
 
   // Verify the token using your JWT_SECRET (ensure it's set in your environment)
-  jwt.verify(token, process.env.JWT_SECRET, (err, decoded) => {
+  jwt.verify(token, process.env.JWT_SECRET, { algorithms: ['HS256'] }, (err, decoded) => {
     if (err) {
       return res.status(401).json({ error: 'Token invalid' });
     }

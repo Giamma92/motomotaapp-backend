@@ -37,7 +37,7 @@ router.get('/championship/:championship_id/lineups/:race_id', authMiddleware, as
       query = query.eq('calendar_id', race_id);
     }
 
-    const { data, error } = await query.select();
+    const { data, error } = await query;
 
     if (error) {
       console.error("Error fetching lineup:", error);
@@ -128,6 +128,33 @@ router.put('/championship/:championship_id/lineups', authMiddleware, async (req,
           message: "Qualifying rider and race rider must be different"
         }
       });
+    }
+
+    // Verify user has a fantasy team in this championship and owns both riders
+    const { data: fantasyTeam, error: teamError } = await db
+      .from('fantasy_teams')
+      .select('official_rider_1, official_rider_2, reserve_rider')
+      .eq('championship_id', championshipId)
+      .eq('user_id', userId)
+      .maybeSingle();
+
+    if (teamError) {
+      console.error('Error fetching fantasy team for lineup validation:', teamError);
+      return res.status(500).json({ error: 'Internal server error' });
+    }
+
+    if (!fantasyTeam) {
+      return res.status(403).json({ error: 'User does not have a fantasy team in this championship.' });
+    }
+
+    const allowedRiders = new Set(
+      [fantasyTeam.official_rider_1, fantasyTeam.official_rider_2, fantasyTeam.reserve_rider]
+        .map(Number)
+        .filter(Number.isInteger)
+    );
+
+    if (!allowedRiders.has(qualifying_rider_id) || !allowedRiders.has(race_rider_id)) {
+      return res.status(400).json({ error: 'Selected riders must belong to your fantasy team.' });
     }
 
     // Get all lineups for the current championship to count rider appearances

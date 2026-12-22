@@ -1,7 +1,8 @@
 const db = require('../models/db');
 const { syncMotoGPResults } = require('../routes/scrapeMotoGP');
 const { calculateAndPersistStandings, loadStandingsRun } = require('../routes/calcScores');
-const { buildZonedDateTime, formatYyyyMmDd, addDaysToYyyyMmDd } = require('../utils/championshipTime');
+const { DEFAULT_CHAMPIONSHIP_TIMEZONE, normalizeTimeZone, buildZonedDateTime, formatYyyyMmDd, addDaysToYyyyMmDd } = require('../utils/championshipTime');
+const { deleteOldNotifications } = require('./notificationService');
 
 /**
  * Checks all active championships and ongoing/concluded race weekends to
@@ -19,6 +20,9 @@ async function checkAndExecuteAutoScoring(options = {}) {
     const resultsSummary = [];
 
     try {
+        // Periodic cleanup of read notifications older than 24h (moved off GET /notifications read path)
+        await deleteOldNotifications(24).catch(() => {});
+
         // 1) Fetch active or latest championships
         const { data: championships, error: champErr } = await db
             .from('championships')
@@ -31,16 +35,23 @@ async function checkAndExecuteAutoScoring(options = {}) {
         }
 
         const now = new Date();
-        const todayYmd = formatYyyyMmDd(now, 'Europe/Rome');
-        // 7 days ago in YYYY-MM-DD
+        const { data: configRows } = await db
+            .from('configuration')
+            .select('championship_id, timezone');
+        const tzByChamp = new Map(
+            (configRows || []).map(c => [Number(c.championship_id), normalizeTimeZone(c.timezone || DEFAULT_CHAMPIONSHIP_TIMEZONE)])
+        );
         const sevenDaysAgo = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
-        const minDateYmd = formatYyyyMmDd(sevenDaysAgo, 'Europe/Rome');
 
         for (const champ of championships) {
             // Only check active or current season championships
             if (champ.is_active === false && champ.year < now.getFullYear() && !options.targetCalendarId) {
                 continue;
             }
+
+            const tz = tzByChamp.get(Number(champ.id)) || DEFAULT_CHAMPIONSHIP_TIMEZONE;
+            const todayYmd = formatYyyyMmDd(now, tz);
+            const minDateYmd = formatYyyyMmDd(sevenDaysAgo, tz);
 
             // Check calendar races for this championship
             let query = db
@@ -80,7 +91,6 @@ async function checkAndExecuteAutoScoring(options = {}) {
                 }
 
                 // Compute session start and trigger times
-                const tz = 'Europe/Rome';
                 const qualTime = race.qualifications_time || '10:50:00';
                 const sprintTime = race.sprint_time || '15:00:00';
                 const eventTime = race.event_time || '14:00:00';

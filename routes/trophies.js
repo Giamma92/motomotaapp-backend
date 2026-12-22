@@ -156,7 +156,25 @@ function badgeLevel(value, thresholds) {
  * Computes per-race statistics for a user across the given championships,
  * based on standings_entries (only completed, non-cancelled races).
  */
-async function computeRaceStats(userId, championships) {
+async function fetchAllStandingsEntries(champIds) {
+  const pageSize = 1000;
+  let from = 0;
+  const all = [];
+  while (true) {
+    const { data, error } = await db.from('standings_entries')
+      .select('championship_id, calendar_id, user_id, qualifying_score, race_score, sprint_bet_score, sprint_bet_delta, race_bet_score, race_bet_delta, score')
+      .in('championship_id', champIds)
+      .range(from, from + pageSize - 1);
+    if (error) throw error;
+    if (!data || data.length === 0) break;
+    all.push(...data);
+    if (data.length < pageSize) break;
+    from += pageSize;
+  }
+  return all;
+}
+
+async function computeRaceStats(userId, championships, preloaded = null) {
   const champIds = championships.map((c) => c.id);
   const empty = {
     racesPlayed: 0, totalPoints: 0, bestRace: null, gpWins: 0, gpPodiums: 0,
@@ -164,16 +182,26 @@ async function computeRaceStats(userId, championships) {
   };
   if (!champIds.length) return empty;
 
-  const [{ data: entries, error: entriesError }, { data: calendars, error: calError }, { data: runs, error: runsError }] = await Promise.all([
-    db.from('standings_entries')
-      .select('championship_id, calendar_id, user_id, qualifying_score, race_score, sprint_bet_score, race_bet_score, score')
-      .in('championship_id', champIds),
-    db.from('calendar').select('id, championship_id, race_order, cancelled, race_id(name, country)').in('championship_id', champIds),
-    db.from('standings_runs').select('calendar_id, status').in('championship_id', champIds)
-  ]);
-  if (entriesError) throw entriesError;
-  if (calError) throw calError;
-  if (runsError) throw runsError;
+  let entries;
+  let calendars;
+  let runs;
+  if (preloaded) {
+    const idSet = new Set(champIds.map(Number));
+    entries = preloaded.entries.filter((e) => idSet.has(Number(e.championship_id)));
+    calendars = preloaded.calendars.filter((c) => idSet.has(Number(c.championship_id)));
+    runs = preloaded.runs.filter((r) => idSet.has(Number(r.championship_id)));
+  } else {
+    const [entriesData, { data: calData, error: calError }, { data: runsData, error: runsError }] = await Promise.all([
+      fetchAllStandingsEntries(champIds),
+      db.from('calendar').select('id, championship_id, race_order, cancelled, race_id(name, country)').in('championship_id', champIds),
+      db.from('standings_runs').select('championship_id, calendar_id, status').in('championship_id', champIds)
+    ]);
+    if (calError) throw calError;
+    if (runsError) throw runsError;
+    entries = entriesData;
+    calendars = calData || [];
+    runs = runsData || [];
+  }
 
   const runStatus = new Map((runs || []).map((r) => [Number(r.calendar_id), r.status]));
   const calendarMap = new Map((calendars || []).map((c) => [Number(c.id), c]));
@@ -235,10 +263,10 @@ async function computeRaceStats(userId, championships) {
 
     const bestQ = max('qualifying_score');
     if (bestQ > 0 && Number(mine.qualifying_score || 0) === bestQ) stats.poles += 1;
-    const bestRB = max('race_bet_score');
-    if (bestRB > 0 && Number(mine.race_bet_score || 0) === bestRB) stats.bestRaceBets += 1;
-    const bestSB = max('sprint_bet_score');
-    if (bestSB > 0 && Number(mine.sprint_bet_score || 0) === bestSB) stats.bestSprintBets += 1;
+    const bestRB = max('race_bet_delta');
+    if (bestRB > 0 && Number(mine.race_bet_delta || 0) === bestRB) stats.bestRaceBets += 1;
+    const bestSB = max('sprint_bet_delta');
+    if (bestSB > 0 && Number(mine.sprint_bet_delta || 0) === bestSB) stats.bestSprintBets += 1;
 
     const leaderPoints = Math.max(...champTotals.values());
     if ((champTotals.get(mine.user_id) || 0) === leaderPoints) stats.racesAsLeader += 1;
@@ -411,7 +439,19 @@ router.get('/achievements/:userId', authMiddleware, async (req, res) => {
       }))
       .sort((a, b) => (b.year || 0) - (a.year || 0) || (a.position || 9) - (b.position || 9));
 
-    const raceStats = await computeRaceStats(userId, championships);
+    const preloadChampIds = championships.map((c) => c.id);
+    let preloaded = null;
+    if (preloadChampIds.length) {
+      const [allEntries, { data: allCalendars, error: calErr }, { data: allRuns, error: runsErr }] = await Promise.all([
+        fetchAllStandingsEntries(preloadChampIds),
+        db.from('calendar').select('id, championship_id, race_order, cancelled, race_id(name, country)').in('championship_id', preloadChampIds),
+        db.from('standings_runs').select('championship_id, calendar_id, status').in('championship_id', preloadChampIds)
+      ]);
+      if (calErr) throw calErr;
+      if (runsErr) throw runsErr;
+      preloaded = { entries: allEntries, calendars: allCalendars || [], runs: allRuns || [] };
+    }
+    const raceStats = await computeRaceStats(userId, championships, preloaded);
     const counts = {
       gold: trophyList.filter((t) => t.trophy_code === 'season_champion').length,
       silver: trophyList.filter((t) => t.trophy_code === 'season_runner_up').length,
@@ -422,10 +462,10 @@ router.get('/achievements/:userId', authMiddleware, async (req, res) => {
     const currentChamp = championships.find((c) => !c.completed_at && c.is_active) ||
       championships.find((c) => !c.completed_at) || championships[0];
     const currentChampId = currentChamp ? currentChamp.id : null;
-    const currentChampYear = currentChamp ? currentChamp.year : 2026;
+    const currentChampYear = currentChamp ? currentChamp.year : new Date().getFullYear();
 
-    // Compute stats for current season only (championship_id = 5 / 2026)
-    const currentSeasonStats = currentChamp ? await computeRaceStats(userId, [currentChamp]) : raceStats;
+    // Reuse preloaded dataset for current season stats (avoids running the same 3 queries twice)
+    const currentSeasonStats = currentChamp ? await computeRaceStats(userId, [currentChamp], preloaded) : raceStats;
 
     const values = {
       // Season
@@ -442,7 +482,7 @@ router.get('/achievements/:userId', authMiddleware, async (req, res) => {
       gp_winner_career: raceStats.gpWins,
       gp_podium_career: raceStats.gpPodiums,
       streak_career: raceStats.maxTopThreeStreak,
-      veteran_career: Math.max(seasons.length, trophyList.length ? new Set(trophyList.map(t => t.year).filter(Boolean)).size : 1)
+      veteran_career: Math.max(seasons.length, trophyList.length ? new Set(trophyList.map(t => t.year).filter(Boolean)).size : 0)
     };
 
     const mapBadge = (b) => {

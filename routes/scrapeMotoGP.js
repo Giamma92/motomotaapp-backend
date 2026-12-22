@@ -102,7 +102,7 @@ function adjustQ1(rows) {
         .filter(({ idx }) => idx >= 2)
         .map(({ row }) => ({
         ...row,
-        position: Number(row.position) + 10,
+        position: row.position != null && Number.isFinite(Number(row.position)) ? Number(row.position) + 10 : null,
         }));
 }
 
@@ -237,6 +237,7 @@ async function syncMotoGPResults(championshipId, calendarId, doUpsert = true) {
     const { data: cal, error: cale } = await db
         .from("calendar")
         .select("race_id(name,location,country)")
+        .eq("championship_id", championshipId)
         .eq("id", calendarId)
         .maybeSingle();
     if (cale || !cal || !cal.race_id)
@@ -307,9 +308,9 @@ async function syncMotoGPResults(championshipId, calendarId, doUpsert = true) {
         }
     }
 
-    const hasQualifyingClassification = (Array.isArray(q2Raw?.classification) && q2Raw.classification.length > 0) || (Array.isArray(q1Raw?.classification) && q1Raw.classification.length > 0);
-    const hasRaceClassification = Array.isArray(racRaw?.classification) && racRaw.classification.length > 0;
-    const hasSprintClassification = Array.isArray(sprRaw?.classification) && sprRaw.classification.length > 0;
+    const hasQualifyingClassification = (Array.isArray(q2Raw) && q2Raw.length > 0) || (Array.isArray(q1Raw) && q1Raw.length > 0);
+    const hasRaceClassification = Array.isArray(racRaw) && racRaw.length > 0;
+    const hasSprintClassification = Array.isArray(sprRaw) && sprRaw.length > 0;
 
     return {
         meta: {
