@@ -109,15 +109,24 @@ router.post('/login', async (req, res) => {
             return res.status(500).json({ error: 'Failed to fetch user roles' });
         }
 
-        // Update last_access timestamp (and transparently upgrade legacy hash to scrypt_v1)
+        // Update last_access timestamp (and transparently upgrade legacy hash to compact salted scrypt s1$)
         const userUpdate = { last_access: new Date().toISOString() };
         if (needsUpgrade && digest) {
             userUpdate.password = hashPasswordFromDigest(digest);
         }
-        const { error: updateError } = await db
+        let { error: updateError } = await db
             .from('users')
             .update(userUpdate)
             .eq('id', username);
+
+        if (updateError && userUpdate.password) {
+            console.warn('Password hash upgrade failed during login, retrying last_access only:', updateError);
+            const retry = await db
+                .from('users')
+                .update({ last_access: userUpdate.last_access })
+                .eq('id', username);
+            updateError = retry.error;
+        }
 
         if (updateError) {
             console.error("Error updating last_access:", updateError);

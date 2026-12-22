@@ -162,6 +162,9 @@ router.put('/user/password', authMiddleware, async (req, res) => {
     if (isPlain && password.length < 8) {
         return res.status(400).json({ error: 'Password must be at least 8 characters long' });
     }
+    if (!isPlain && !/^[0-9a-f]{64}$/i.test(password)) {
+        return res.status(400).json({ error: 'Invalid password hash format' });
+    }
 
     try {
         const { data: currentUser, error: fetchError } = await db
@@ -248,12 +251,20 @@ router.get('/admin/users', authMiddleware, authorizeRoles('Admin'), async (req, 
 // Optionally sets a temporary password if provided.
 router.put('/admin/users/:userId/enable-pwd-reset', authMiddleware, authorizeRoles('Admin'), async (req, res) => {
     const { userId } = req.params;
-    const { tempPassword } = req.body || {};
+    const { tempPassword, encoding } = req.body || {};
 
     try {
         const updateData = { pwd_reset: 1 };
         if (tempPassword && typeof tempPassword === 'string' && tempPassword.trim()) {
-            updateData.password = hashPasswordFromPlain(tempPassword.trim());
+            const trimmedTemp = tempPassword.trim();
+            if (encoding === 'sha256') {
+                if (!/^[0-9a-f]{64}$/i.test(trimmedTemp)) {
+                    return res.status(400).json({ error: 'Invalid temporary password hash format' });
+                }
+                updateData.password = hashPasswordFromDigest(trimmedTemp);
+            } else {
+                updateData.password = hashPasswordFromPlain(trimmedTemp);
+            }
         }
 
         const { data, error } = await db
