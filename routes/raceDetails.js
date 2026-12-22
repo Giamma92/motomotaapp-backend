@@ -223,14 +223,15 @@ router.get('/championship/:championship_id/race-details/:calendar_id', authMiddl
 });
 
 /**
- * GET /api/championship/:championship_id/races/:calendar_id/fill-missing-lineups
- * Copy each missing user's latest available lineup before the current race.
+ * GET / POST /api/championship/:championship_id/races/:calendar_id/fill-missing-lineups
+ * Copy each missing user's latest available lineup before the current race
+ * (falling back to their fantasy team's official riders if no prior lineup exists).
  */
 async function handleFillMissingLineups(req, res) {
     try {
         const championshipId = req.params.championship_id;
         const calendarId = req.params.calendar_id;
-    
+
         // 1) Current race date
         const { data: currRace, error: currErr } = await db
             .from('calendar')
@@ -240,7 +241,7 @@ async function handleFillMissingLineups(req, res) {
             .maybeSingle();
         if (currErr || !currRace) return res.status(404).json({ error: 'Current race not found' });
         if (currRace.cancelled) return res.status(400).json({ error: 'Race has been cancelled.' });
-    
+
         // 2) Existing current race lineups (to avoid duplicates)
         const { data: currLineups, error: currLineupsErr } = await db
             .from('lineups')
@@ -252,11 +253,12 @@ async function handleFillMissingLineups(req, res) {
         // 3) Only users participating in the championship need an automatic lineup.
         const { data: fantasyTeams, error: fantasyTeamsErr } = await db
             .from('fantasy_teams')
-            .select('user_id')
+            .select('user_id,official_rider_1,official_rider_2')
             .eq('championship_id', championshipId);
         if (fantasyTeamsErr) return res.status(500).json({ error: fantasyTeamsErr.message });
 
         const existing = new Set((currLineups ?? []).map(r => r.user_id));
+        const teamByUser = new Map((fantasyTeams ?? []).map(t => [t.user_id, t]));
         const missingUserIds = (fantasyTeams ?? [])
             .map(team => team.user_id)
             .filter(userId => userId && !existing.has(userId));
@@ -273,14 +275,18 @@ async function handleFillMissingLineups(req, res) {
         // 4) Load all previous lineups for missing users and keep the latest per user.
         const { data: previousLineups, error: previousLineupsErr } = await db
             .from('lineups')
-            .select('user_id,qualifying_rider_id,race_rider_id,calendar_id(id,event_date)')
+            .select('user_id,qualifying_rider_id,race_rider_id,calendar_id(id,event_date,cancelled)')
             .eq('championship_id', championshipId)
             .in('user_id', missingUserIds);
         if (previousLineupsErr) return res.status(500).json({ error: previousLineupsErr.message });
 
         const latestLineupByUser = new Map();
         const orderedPreviousLineups = (previousLineups ?? [])
-            .filter(lineup => lineup.calendar_id?.event_date && lineup.calendar_id.event_date < currRace.event_date)
+            .filter(lineup =>
+                lineup.calendar_id?.event_date &&
+                !lineup.calendar_id?.cancelled &&
+                lineup.calendar_id.event_date < currRace.event_date
+            )
             .sort((left, right) => right.calendar_id.event_date.localeCompare(left.calendar_id.event_date));
 
         for (const lineup of orderedPreviousLineups) {
@@ -295,20 +301,37 @@ async function handleFillMissingLineups(req, res) {
             .maybeSingle();
         const championshipTimeZone = normalizeTimeZone(config?.timezone || DEFAULT_CHAMPIONSHIP_TIMEZONE);
         const modifiedAt = formatSqlTimestamp(new Date(), championshipTimeZone);
-    
-        // 5) Prepare inserts from each user's latest available lineup.
+
+        // 5) Prepare inserts from each user's latest available lineup, or fallback to fantasy team official riders.
         const rows = missingUserIds
-            .map(userId => latestLineupByUser.get(userId))
-            .filter(Boolean)
-            .map(lineup => ({
-            championship_id: championshipId,
-            calendar_id: calendarId,
-            user_id: lineup.user_id,
-            qualifying_rider_id: lineup.qualifying_rider_id,
-            race_rider_id: lineup.race_rider_id,
-            modified_at: modifiedAt,
-            automatically_inserted: true
-            }));
+            .map(userId => {
+                const prev = latestLineupByUser.get(userId);
+                if (prev?.qualifying_rider_id && prev?.race_rider_id) {
+                    return {
+                        championship_id: championshipId,
+                        calendar_id: calendarId,
+                        user_id: userId,
+                        qualifying_rider_id: prev.qualifying_rider_id,
+                        race_rider_id: prev.race_rider_id,
+                        modified_at: modifiedAt,
+                        automatically_inserted: true
+                    };
+                }
+                const team = teamByUser.get(userId);
+                if (team?.official_rider_1 && team?.official_rider_2) {
+                    return {
+                        championship_id: championshipId,
+                        calendar_id: calendarId,
+                        user_id: userId,
+                        qualifying_rider_id: team.official_rider_1,
+                        race_rider_id: team.official_rider_2,
+                        modified_at: modifiedAt,
+                        automatically_inserted: true
+                    };
+                }
+                return null;
+            })
+            .filter(Boolean);
 
         if (!rows.length) {
             return res.status(200).json({
@@ -318,19 +341,18 @@ async function handleFillMissingLineups(req, res) {
                 message: 'No previous lineups found for missing users'
             });
         }
-    
+
         const { error: insertErr, count } = await db
             .from('lineups')
             .upsert(rows, { onConflict: 'championship_id,user_id,calendar_id', count: 'exact' });
         if (insertErr) return res.status(500).json({ error: insertErr.message });
-    
+
         return res.status(200).json({
             inserted: count ?? rows.length,
             missingUsers: missingUserIds.length,
             withoutPreviousLineup: missingUserIds.length - rows.length,
             message: `Inserted ${count ?? rows.length} automatic lineups`
         });
-        
     } catch (e) {
         console.error(e);
         return res.status(500).json({ error: 'Internal server error' });

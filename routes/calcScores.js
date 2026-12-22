@@ -236,8 +236,11 @@ async function calculateAndPersistStandings(championshipId, calendarId, { force 
         }
     }
 
-    if (!force && existingRun?.status === runStatus && existingRun.source_hash === sourceHash) {
-        console.log(`Standings already up to date for championship ${championshipId}, calendar ${calendarId}`);
+    const encodedSourceHash = `${runStatus}:${sourceHash}`;
+    const existingStage = existingRun?.stage || (existingRun?.status === 'completed' ? 'completed' : null);
+
+    if (!force && existingRun?.status === 'completed' && existingStage === runStatus && (existingRun.source_hash === encodedSourceHash || existingRun.source_hash === sourceHash)) {
+        console.log(`Standings already up to date for championship ${championshipId}, calendar ${calendarId} (${runStatus})`);
         return { ok: true, results, scoringContext: effectiveScoringContext, runStatus };
     }
 
@@ -252,7 +255,7 @@ async function calculateAndPersistStandings(championshipId, calendarId, { force 
         race_bet_score: result.race_bet_score,
         race_bet_delta: result.race_bet_delta,
         score: result.score,
-        source_hash: sourceHash,
+        source_hash: encodedSourceHash,
         calculated_at: new Date().toISOString()
     }));
 
@@ -260,7 +263,7 @@ async function calculateAndPersistStandings(championshipId, calendarId, { force 
         championship_id: championshipId,
         calendar_id: calendarId,
         status: 'running',
-        source_hash: sourceHash,
+        source_hash: encodedSourceHash,
         calculated_at: new Date().toISOString(),
         last_error: null
     };
@@ -373,7 +376,8 @@ async function calculateAndPersistStandings(championshipId, calendarId, { force 
 
     await upsertStandingsRun({
         ...runPayload,
-        status: runStatus,
+        status: 'completed',
+        source_hash: encodedSourceHash,
         last_error: null
     });
 
@@ -398,15 +402,30 @@ async function calculateAndPersistStandings(championshipId, calendarId, { force 
         notifTitle = '⏱️ Punteggi parziali: Qualifiche';
         notifBody = `I punteggi delle qualifiche per ${raceName} sono stati calcolati.`;
       }
-      await notifyChampionshipUsers({
-        championshipId,
-        excludeUserId: null,
-        category: 'score_update',
-        title: notifTitle,
-        body: notifBody,
-        type: 'info',
-        link: `/standings-breakdown`
-      });
+
+      // Deduplicate score_update notifications within a 12-hour window for the same race & stage
+      const twelveHoursAgo = new Date(Date.now() - 12 * 60 * 60 * 1000).toISOString();
+      const { data: recentDuplicateNotifs } = await db
+        .from('notifications')
+        .select('id')
+        .eq('championship_id', championshipId)
+        .eq('category', 'score_update')
+        .eq('title', notifTitle)
+        .eq('body', notifBody)
+        .gte('created_at', twelveHoursAgo)
+        .limit(1);
+
+      if (!recentDuplicateNotifs || recentDuplicateNotifs.length === 0) {
+        await notifyChampionshipUsers({
+          championshipId,
+          excludeUserId: null,
+          category: 'score_update',
+          title: notifTitle,
+          body: notifBody,
+          type: 'info',
+          link: `/standings-breakdown`
+        });
+      }
     } catch (err) {
       console.error('Failed to send score update notification:', err);
     }
@@ -441,22 +460,22 @@ function hasQualifyingResults(motogpResults) {
     return (motogpResults || []).some(result =>
         toPositiveNumber(result?.qualifying_scoring_position) !== null ||
         toPositiveNumber(result?.qualifying_position) !== null ||
-        (toFiniteNumber(result?.qualifying_scoring_points) ?? 0) > 0 ||
-        (toFiniteNumber(result?.qualifying_points) ?? 0) > 0
+        toPositiveNumber(result?.qualifying_scoring_points) !== null ||
+        toPositiveNumber(result?.qualifying_points) !== null
     );
 }
 
 function hasSprintResults(motogpResults) {
     return (motogpResults || []).some(result =>
         toPositiveNumber(result?.sprint_position) !== null ||
-        (toFiniteNumber(result?.sprint_points) ?? 0) > 0
+        toPositiveNumber(result?.sprint_points) !== null
     );
 }
 
 function hasRaceResults(motogpResults) {
     return (motogpResults || []).some(result =>
         toPositiveNumber(result?.race_position) !== null ||
-        (toFiniteNumber(result?.race_points) ?? 0) > 0
+        toPositiveNumber(result?.race_points) !== null
     );
 }
 
@@ -679,6 +698,10 @@ function getRacePoints(result) {
         return explicitPoints;
     }
 
+    if (toPositiveNumber(result.race_position) === null) {
+        return 0;
+    }
+
     return getMotoGPPoints(result.race_position);
 }
 
@@ -689,11 +712,11 @@ function calculateBetDelta(selectedPosition, actualPosition, betScore) {
     if (selected === null || score === 0) {
         return 0;
     }
-    if (actualPosition === undefined) {
-        return 0;
-    }
     const actual = toPositiveNumber(actualPosition);
-    if (actual !== null && (selected === actual || selected === (actual - 1))) {
+    if (actual === null) {
+        return -Math.floor(score / 2);
+    }
+    if (selected === actual || selected === (actual - 1)) {
         return score;
     }
     return -Math.floor(score / 2);
@@ -878,6 +901,8 @@ function computeSourceHash(payload) {
         .digest('hex');
 }
 
+const VOLATILE_HASH_KEYS = new Set(['now', 'modified_at', 'calculated_at']);
+
 function normalizeForHash(value) {
     if (Array.isArray(value)) {
         return value
@@ -887,6 +912,7 @@ function normalizeForHash(value) {
 
     if (value && typeof value === 'object') {
         return Object.keys(value)
+            .filter(key => !VOLATILE_HASH_KEYS.has(key))
             .sort()
             .reduce((acc, key) => {
                 acc[key] = normalizeForHash(value[key]);
@@ -1057,6 +1083,7 @@ async function ensureMissingLineupsForScoring(championshipId, calendarId, fantas
         const championshipTimeZone = normalizeTimeZone(timeZone || DEFAULT_CHAMPIONSHIP_TIMEZONE);
         const modifiedAt = formatSqlTimestamp(new Date(), championshipTimeZone);
         const existingUserIds = new Set((currentLineups || []).map(lineup => normalizeUserId(lineup.user_id)));
+        const teamByUser = new Map((fantasyTeams || []).map(team => [normalizeUserId(team.user_id?.id), team]));
         const missingUserIds = (fantasyTeams || [])
             .map(team => normalizeUserId(team.user_id?.id))
             .filter(userId => userId && !existingUserIds.has(userId));
@@ -1065,16 +1092,22 @@ async function ensureMissingLineupsForScoring(championshipId, calendarId, fantas
             return currentLineups;
         }
 
-        const previousRaceId = await loadPreviousCalendarId(championshipId, calendarId);
-        if (!previousRaceId) {
+        const { data: currentRace, error: currentRaceError } = await db
+            .from('calendar')
+            .select('id,event_date')
+            .eq('championship_id', championshipId)
+            .eq('id', calendarId)
+            .maybeSingle();
+
+        if (currentRaceError || !currentRace) {
+            console.error('Error loading current calendar race for fallback scoring:', currentRaceError);
             return currentLineups;
         }
 
         const { data: previousLineups, error: previousLineupsError } = await db
             .from('lineups')
-            .select('user_id,qualifying_rider_id,race_rider_id')
+            .select('user_id,qualifying_rider_id,race_rider_id,calendar_id(id,event_date,cancelled)')
             .eq('championship_id', championshipId)
-            .eq('calendar_id', previousRaceId)
             .in('user_id', missingUserIds);
 
         if (previousLineupsError) {
@@ -1082,15 +1115,52 @@ async function ensureMissingLineupsForScoring(championshipId, calendarId, fantas
             return null;
         }
 
-        const rows = (previousLineups || []).map(lineup => ({
-            championship_id: championshipId,
-            calendar_id: calendarId,
-            user_id: lineup.user_id,
-            qualifying_rider_id: lineup.qualifying_rider_id,
-            race_rider_id: lineup.race_rider_id,
-            modified_at: modifiedAt,
-            automatically_inserted: true
-        }));
+        const latestLineupByUser = new Map();
+        const orderedPreviousLineups = (previousLineups || [])
+            .filter(lineup =>
+                lineup.calendar_id?.event_date &&
+                !lineup.calendar_id?.cancelled &&
+                lineup.calendar_id.event_date < currentRace.event_date
+            )
+            .sort((left, right) => right.calendar_id.event_date.localeCompare(left.calendar_id.event_date));
+
+        for (const lineup of orderedPreviousLineups) {
+            const uid = normalizeUserId(lineup.user_id);
+            if (!uid || latestLineupByUser.has(uid)) continue;
+            latestLineupByUser.set(uid, lineup);
+        }
+
+        const rows = missingUserIds
+            .map(userId => {
+                const prev = latestLineupByUser.get(userId);
+                if (prev?.qualifying_rider_id && prev?.race_rider_id) {
+                    return {
+                        championship_id: championshipId,
+                        calendar_id: calendarId,
+                        user_id: userId,
+                        qualifying_rider_id: prev.qualifying_rider_id,
+                        race_rider_id: prev.race_rider_id,
+                        modified_at: modifiedAt,
+                        automatically_inserted: true
+                    };
+                }
+                const team = teamByUser.get(userId);
+                const qualRiderId = normalizeEntityId(team?.official_rider_1?.id ?? team?.official_rider_1);
+                const raceRiderId = normalizeEntityId(team?.official_rider_2?.id ?? team?.official_rider_2);
+                if (qualRiderId && raceRiderId) {
+                    return {
+                        championship_id: championshipId,
+                        calendar_id: calendarId,
+                        user_id: userId,
+                        qualifying_rider_id: qualRiderId,
+                        race_rider_id: raceRiderId,
+                        modified_at: modifiedAt,
+                        automatically_inserted: true
+                    };
+                }
+                return null;
+            })
+            .filter(Boolean);
 
         if (rows.length > 0) {
             const { error: insertError } = await db
@@ -1251,7 +1321,22 @@ async function loadStandingsRun(championshipId, calendarId) {
             return null;
         }
 
-        return data || null;
+        if (!data) return null;
+
+        let stage = data.status === 'completed' ? 'completed' : null;
+        const hashStr = String(data.source_hash || '');
+        if (hashStr.startsWith('partial_qualifying:')) {
+            stage = 'partial_qualifying';
+        } else if (hashStr.startsWith('partial_sprint:')) {
+            stage = 'partial_sprint';
+        } else if (hashStr.startsWith('completed:')) {
+            stage = 'completed';
+        }
+
+        return {
+            ...data,
+            stage
+        };
     } catch (err) {
         console.error('Unexpected error fetching standings run:', err);
         return null;
@@ -1266,23 +1351,37 @@ async function syncBetOutcomes(championshipId, calendarId, sprintBets, raceBets,
         );
         const resultByRider = new Map(motogpResults.map(result => [normalizeEntityId(result.rider_id), result]));
 
-        const sprintUpdates = scoringContext?.sprintSettled ? (sprintBets || []).map(bet => {
+        const sprintUpdates = (sprintBets || []).map(bet => {
+            if (!scoringContext?.sprintSettled) {
+                return {
+                    id: bet.id,
+                    outcome: null,
+                    modified_at: modifiedAt
+                };
+            }
             const actual = resultByRider.get(normalizeEntityId(bet.rider_id));
             return {
                 id: bet.id,
                 outcome: isSuccessfulBet(bet.position, actual?.sprint_position) ? 'true' : 'false',
                 modified_at: modifiedAt
             };
-        }) : [];
+        });
 
-        const raceUpdates = scoringContext?.raceSettled ? (raceBets || []).map(bet => {
+        const raceUpdates = (raceBets || []).map(bet => {
+            if (!scoringContext?.raceSettled) {
+                return {
+                    id: bet.id,
+                    outcome: null,
+                    modified_at: modifiedAt
+                };
+            }
             const actual = resultByRider.get(normalizeEntityId(bet.rider_id));
             return {
                 id: bet.id,
                 outcome: isSuccessfulBet(bet.position, actual?.race_position) ? 'true' : 'false',
                 modified_at: modifiedAt
             };
-        }) : [];
+        });
 
         if (sprintUpdates.length > 0) {
             const sprintResults = await Promise.all(

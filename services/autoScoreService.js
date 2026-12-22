@@ -1,7 +1,13 @@
 const db = require('../models/db');
 const { syncMotoGPResults } = require('../routes/scrapeMotoGP');
 const { calculateAndPersistStandings, loadStandingsRun } = require('../routes/calcScores');
-const { DEFAULT_CHAMPIONSHIP_TIMEZONE, normalizeTimeZone, buildZonedDateTime, formatYyyyMmDd, addDaysToYyyyMmDd } = require('../utils/championshipTime');
+const {
+    DEFAULT_CHAMPIONSHIP_TIMEZONE,
+    normalizeTimeZone,
+    buildZonedDateTime,
+    formatYyyyMmDd,
+    addDaysToYyyyMmDd
+} = require('../utils/championshipTime');
 const { deleteOldNotifications } = require('./notificationService');
 
 /**
@@ -81,11 +87,20 @@ async function checkAndExecuteAutoScoring(options = {}) {
                     continue;
                 }
 
-                // Check if standings have already been successfully calculated to full completion
+                // Check if standings have already been calculated or are currently running
                 const run = await loadStandingsRun(champ.id, race.id);
                 const currentStatus = run?.status || null;
+                const currentStage = run?.stage || (currentStatus === 'completed' ? 'completed' : null);
 
-                if (!options.force && currentStatus === 'completed') {
+                // Avoid concurrent overlapping executions within 3 minutes
+                if (!options.force && currentStatus === 'running' && run?.calculated_at) {
+                    const startedAgoMs = now.getTime() - new Date(run.calculated_at).getTime();
+                    if (Number.isFinite(startedAgoMs) && startedAgoMs >= 0 && startedAgoMs < 3 * 60 * 1000) {
+                        continue;
+                    }
+                }
+
+                if (!options.force && currentStatus === 'completed' && currentStage === 'completed') {
                     // Entire race weekend has already been scored and completed!
                     continue;
                 }
@@ -112,26 +127,37 @@ async function checkAndExecuteAutoScoring(options = {}) {
                 const isSprintTime = isRaceTime || (todayYmd === race.event_date) || now.getTime() >= sprintTriggerMs;
                 const isQualTime = isSprintTime || now.getTime() >= qualTriggerMs;
 
-                // Determine target stage
-                let targetStage = null;
+                // Determine desired stage based on time and current stage
+                let desiredStage = null;
                 if (isRaceTime) {
-                    targetStage = 'race';
+                    desiredStage = 'race';
                 } else if (isSprintTime) {
-                    if (currentStatus !== 'partial_sprint') {
-                        targetStage = 'sprint';
+                    if (currentStage !== 'partial_sprint' && currentStage !== 'completed') {
+                        desiredStage = 'sprint';
                     }
                 } else if (isQualTime) {
-                    if (currentStatus !== 'partial_qualifying') {
-                        targetStage = 'qualifying';
+                    if (currentStage !== 'partial_qualifying' && currentStage !== 'partial_sprint' && currentStage !== 'completed') {
+                        desiredStage = 'qualifying';
                     }
                 }
 
-                if (!targetStage && !options.force) {
+                if (!desiredStage && !options.force) {
                     // Not yet time for next stage or already up to date
                     continue;
                 }
 
-                console.log(`${logPrefix} Triggering scoring for Round ${race.race_order} (${race.race_id?.name || 'GP'}) - Target: ${targetStage || 'force'}...`);
+                // Cooldown: if we already updated standings for this race in the last 10 minutes at the same stage, skip
+                if (!options.force && run?.calculated_at) {
+                    const sinceLastMs = now.getTime() - new Date(run.calculated_at).getTime();
+                    if (Number.isFinite(sinceLastMs) && sinceLastMs >= 0 && sinceLastMs < 10 * 60 * 1000) {
+                        const expectedStageForDesired = desiredStage === 'race' ? 'completed' : desiredStage === 'sprint' ? 'partial_sprint' : 'partial_qualifying';
+                        if (currentStage === expectedStageForDesired) {
+                            continue;
+                        }
+                    }
+                }
+
+                console.log(`${logPrefix} Triggering scoring for Round ${race.race_order} (${race.race_id?.name || 'GP'}) - Target: ${desiredStage || 'force'}...`);
 
                 // Step A: Sync official Dorna results
                 let syncResult = null;
@@ -141,36 +167,59 @@ async function checkAndExecuteAutoScoring(options = {}) {
                     console.error(`${logPrefix} Error syncing results for round ${race.race_order}:`, syncErr.message);
                 }
 
-                // Check if official results for target stage have been published by Dorna
+                const hasRace = Boolean(syncResult?.hasRaceClassification);
+                const hasSprint = Boolean(syncResult?.hasSprintClassification);
+                const hasQual = Boolean(syncResult?.hasQualifyingClassification);
+
+                // Resolve the highest stage that is both ready and represents progress over currentStage
+                let targetStage = desiredStage;
                 let hasOfficialResults = false;
                 let missingReason = '';
 
-                if (targetStage === 'race') {
-                    hasOfficialResults = Boolean(syncResult?.hasRaceClassification);
-                    missingReason = 'Official race results not yet published by Dorna';
-                } else if (targetStage === 'sprint') {
-                    hasOfficialResults = Boolean(syncResult?.hasSprintClassification);
-                    missingReason = 'Official sprint results not yet published by Dorna';
-                } else if (targetStage === 'qualifying') {
-                    hasOfficialResults = Boolean(syncResult?.hasQualifyingClassification);
-                    missingReason = 'Official qualifying results not yet published by Dorna';
+                if (desiredStage === 'race') {
+                    if (hasRace) {
+                        targetStage = 'race';
+                        hasOfficialResults = true;
+                    } else if (hasSprint && currentStage !== 'partial_sprint' && currentStage !== 'completed') {
+                        targetStage = 'sprint';
+                        hasOfficialResults = true;
+                    } else if (hasQual && !currentStage) {
+                        targetStage = 'qualifying';
+                        hasOfficialResults = true;
+                    } else {
+                        missingReason = 'Official race results not yet published by Dorna';
+                    }
+                } else if (desiredStage === 'sprint') {
+                    if (hasSprint) {
+                        targetStage = 'sprint';
+                        hasOfficialResults = true;
+                    } else if (hasQual && !currentStage) {
+                        targetStage = 'qualifying';
+                        hasOfficialResults = true;
+                    } else {
+                        missingReason = 'Official sprint results not yet published by Dorna';
+                    }
+                } else if (desiredStage === 'qualifying') {
+                    if (hasQual) {
+                        targetStage = 'qualifying';
+                        hasOfficialResults = true;
+                    } else {
+                        missingReason = 'Official qualifying results not yet published by Dorna';
+                    }
                 } else {
-                    hasOfficialResults = Boolean(
-                        syncResult?.hasRaceClassification ||
-                        syncResult?.hasSprintClassification ||
-                        syncResult?.hasQualifyingClassification
-                    );
+                    hasOfficialResults = hasRace || hasSprint || hasQual;
+                    targetStage = hasRace ? 'race' : hasSprint ? 'sprint' : hasQual ? 'qualifying' : 'force';
                     missingReason = 'No official results published yet by Dorna';
                 }
 
                 if (!hasOfficialResults && !options.force) {
-                    console.log(`${logPrefix} Dorna has not yet published ${targetStage} results for Round ${race.race_order}. Will retry on next check.`);
+                    console.log(`${logPrefix} Dorna has not yet published ${desiredStage} results for Round ${race.race_order}. Will retry on next check.`);
                     resultsSummary.push({
                         championshipId: champ.id,
                         calendarId: race.id,
                         raceOrder: race.race_order,
                         raceName: race.race_id?.name,
-                        targetStage,
+                        targetStage: desiredStage,
                         status: 'waiting_for_official_results',
                         message: missingReason
                     });
@@ -178,7 +227,7 @@ async function checkAndExecuteAutoScoring(options = {}) {
                 }
 
                 // Step B: Calculate and persist standings
-                const calcResult = await calculateAndPersistStandings(champ.id, race.id, { force: true });
+                const calcResult = await calculateAndPersistStandings(champ.id, race.id, { force: Boolean(options.force) });
 
                 if (calcResult.ok) {
                     console.log(`${logPrefix} SUCCESS: Scores calculated and persisted for Round ${race.race_order} (${race.race_id?.name}) [stage: ${calcResult.runStatus || targetStage}]!`);
